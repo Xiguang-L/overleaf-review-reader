@@ -23,13 +23,22 @@
         </select>
       </label>
     </header>
-    <p class="privacy" data-message="privacy_note">Reads comments, replies, author names and dates in the open Overleaf project. Selected source text is optional. The extension keeps this data on your device and never changes the project.</p>
+    <p class="privacy" data-message="privacy_note">Reads comments, replies, author names and dates in the open Overleaf project. Selected source text is optional. Local drafts are filled in the editor for you to review and send.</p>
     <div class="controls">
       <button id="refresh" type="button" disabled>Read project comments</button>
       <label><input id="include-quotes" type="checkbox" disabled> <span data-message="include_quotes">Include selected source text</span></label>
       <button id="export" type="button" disabled data-message="export">Export project JSON</button>
     </div>
     <p id="notice" role="status" aria-live="polite"></p>
+    <details id="reply-draft" hidden>
+      <summary data-message="open_reply_draft">Fill in a local reply draft</summary>
+      <p id="reply-draft-help" data-message="reply_draft_help">Choose a JSON draft for an existing discussion. The reader will open the discussion and fill its reply box for you to review and send.</p>
+      <label>
+        <span data-message="reply_draft_file">Draft JSON file</span>
+        <input id="reply-draft-file" type="file" accept=".json,application/json" aria-describedby="reply-draft-help" disabled>
+      </label>
+      <p id="reply-draft-notice" role="status" aria-live="polite"></p>
+    </details>
     <details id="diagnostics" hidden>
       <summary data-message="diagnostics">Read diagnostics (no comment text, names or project ID)</summary>
       <pre id="diagnostic-text"></pre>

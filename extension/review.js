@@ -1,6 +1,7 @@
 import { readFromEditor } from "./client.js";
-import { buildSnapshot, filterThreads, readTarget } from "./core.js";
+import { buildSnapshot, filterThreads, parseReplyDraft, projectIdFromUrl, readTarget } from "./core.js";
 import { catalogPaths, formatMessage, languageChoice, resolveLanguage } from "./i18n.js";
+import { checkEditorBeforeDraft, prefillReply } from "./reply-editor.js";
 
 const $ = (id) => document.getElementById(id);
 const target = readTarget(location.hash);
@@ -9,6 +10,7 @@ const download = $("export");
 const quoteToggle = $("include-quotes");
 const threadList = $("threads");
 const languageSelect = $("language");
+const draftFile = $("reply-draft-file");
 const languageKey = "overleaf-review-reader.language";
 const consentKey = "overleaf-review-reader.read-consent-v1";
 const catalogs = {};
@@ -17,6 +19,8 @@ let phase = "ready";
 let snapshot = null;
 let failure = null;
 let mayRead = readPreference(consentKey) === "yes";
+let draftBusy = false;
+let draftMessage = null;
 
 function readPreference(key) {
   try { return localStorage.getItem(key); }
@@ -135,11 +139,16 @@ function editorError(result) {
 
 function render() {
   refresh.textContent = t(mayRead ? "refresh" : "read");
-  refresh.disabled = quoteToggle.disabled = !target || phase === "loading";
+  refresh.disabled = quoteToggle.disabled = !target || phase === "loading" || draftBusy;
   download.disabled = !snapshot?.summary.messages_with_body;
   $("project").hidden = $("diagnostics").hidden = !snapshot;
   $("project").textContent = snapshot?.title ?? "";
   $("filters").hidden = !snapshot?.threads.length;
+  $("reply-draft").hidden = !snapshot?.summary.open;
+  draftFile.disabled = !snapshot?.summary.open || draftBusy;
+  const draftNotice = $("reply-draft-notice");
+  draftNotice.textContent = draftMessage ? t(draftMessage.key) : "";
+  draftNotice.classList.toggle("warning", Boolean(draftMessage?.warning));
 
   if (snapshot) showResult();
   else if (!target) notice(t("open_editor"));
@@ -150,7 +159,7 @@ function render() {
 }
 
 async function load() {
-  if (!target || !mayRead || phase === "loading") return;
+  if (!target || !mayRead || phase === "loading" || draftBusy) return;
   phase = "loading";
   snapshot = null;
   failure = null;
@@ -170,6 +179,97 @@ async function load() {
     failure = { key };
   } finally {
     phase = "ready";
+    render();
+  }
+}
+
+function navigateEditor(url) {
+  return new Promise((resolve, reject) => {
+    function finish(error) {
+      clearTimeout(timeout);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      error ? reject(error) : resolve();
+    }
+
+    function onUpdated(tabId, change, tab) {
+      if (tabId !== target.tabId) return;
+      if (change.status === "complete") {
+        finish(projectIdFromUrl(tab.url) === target.projectId ? null : new Error("Project changed"));
+      }
+    }
+
+    function onRemoved(tabId) {
+      if (tabId === target.tabId) finish(new Error("Project tab closed"));
+    }
+
+    const timeout = setTimeout(() => finish(new Error("Project tab timed out")), 15000);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    chrome.tabs.update(target.tabId, { url: url.href, active: true }).catch(finish);
+  });
+}
+
+function draftResult(result) {
+  if (result?.ok) return "reply_draft_ready";
+  if (result?.reason === "existing-draft") return "reply_draft_existing";
+  if (result?.reason === "wrong-project") return "error_wrong_project";
+  return "reply_draft_unavailable";
+}
+
+async function fillReplyDraft(draft) {
+  if (draft.projectId !== target.projectId) return "reply_draft_wrong_project";
+
+  const [read] = await chrome.scripting.executeScript({
+    target: { tabId: target.tabId }, func: readFromEditor, args: [target.projectId, true]
+  });
+  if (!read?.result?.ok) return draftResult(read?.result);
+  const current = buildSnapshot(read.result, target.projectId);
+  const thread = current.threads.find(({ id }) => id === draft.threadId);
+  const firstMessageId = thread?.messages[0]?.id;
+  if (thread?.status !== "open" || !firstMessageId) return "reply_draft_thread_missing";
+  const docIds = new Set(thread.anchors.map(({ doc_id }) => doc_id));
+  const [docId] = docIds;
+  if (docIds.size !== 1 || !/^[0-9a-f]{24}$/i.test(docId)) return "reply_draft_position_missing";
+
+  const [preflight] = await chrome.scripting.executeScript({
+    target: { tabId: target.tabId }, world: "MAIN", func: checkEditorBeforeDraft, args: [target.projectId]
+  });
+  if (!preflight?.result?.ok) return draftResult(preflight?.result);
+  const original = await chrome.tabs.get(target.tabId);
+  if (projectIdFromUrl(original.url) !== target.projectId) return "error_wrong_project";
+
+  const url = new URL(original.url);
+  url.search = new URLSearchParams({ doc: docId, comment: thread.id });
+  url.hash = "";
+  await navigateEditor(url);
+  const [execution] = await chrome.scripting.executeScript({
+    target: { tabId: target.tabId }, world: "MAIN", func: prefillReply,
+    args: [target.projectId, firstMessageId, draft.body]
+  });
+  return draftResult(execution?.result);
+}
+
+async function importReplyDraft(file) {
+  if (!file || !snapshot || draftBusy) return;
+  draftBusy = true;
+  draftMessage = { key: "reply_draft_loading" };
+  render();
+  let key;
+  try {
+    const draft = parseReplyDraft(await file.text());
+    try {
+      // Two reader tabs can refer to the same editor. Run the preflight and
+      // navigation together so one import cannot replace the other's draft.
+      key = await navigator.locks.request(`reply-draft:${target.tabId}`, () => fillReplyDraft(draft));
+    }
+    catch { key = "reply_draft_unavailable"; }
+  } catch {
+    key = "reply_draft_invalid";
+  } finally {
+    draftBusy = false;
+    draftMessage = { key, warning: key !== "reply_draft_ready" };
+    draftFile.value = "";
     render();
   }
 }
@@ -201,6 +301,7 @@ refresh.addEventListener("click", () => {
   void load();
 });
 quoteToggle.addEventListener("change", load);
+draftFile.addEventListener("change", () => void importReplyDraft(draftFile.files[0]));
 $("query").addEventListener("input", showThreads);
 $("status").addEventListener("change", showThreads);
 languageSelect.addEventListener("change", () => {

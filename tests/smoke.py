@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 from playwright.sync_api import expect, sync_playwright
@@ -23,6 +24,11 @@ THREADS = {
     "second": {"resolved": True, "messages": [{"id": "m3", "content": "Confirmed."}]},
     "third": {"messages": [{"id": "m4", "content": None}]},
 }
+
+DRAFT_DOC = "0123456789abcdef01234568"
+DRAFT_THREAD = "0123456789abcdef01234569"
+DRAFT_MESSAGE = "0123456789abcdef0123456a"
+DRAFT_TEXT = "Updated the results.\nKeep <b>this</b> as text."
 
 DEMO = {
     "en": {
@@ -46,6 +52,44 @@ def read_export(viewer):
     with viewer.expect_download() as exported:
         viewer.locator("#export").click()
     return json.loads(exported.value.path().read_text(encoding="utf-8"))
+
+
+def reply_editor_fixture():
+    return f"""<title>Fixture - Overleaf</title>
+        <section id="other-thread" class="review-panel-entry-comment review-panel-entry-selected">
+            <div class="review-panel-comment-wrapper">
+                <button id="review-panel-comment-options-btn-other">Options</button>
+            </div>
+            <div class="review-panel-comment-input"><div class="cm-content" contenteditable="true"></div></div>
+        </section>
+        <section id="draft-thread" class="review-panel-entry-comment">
+            <div class="review-panel-comment-wrapper">
+                <button id="review-panel-comment-options-btn-{DRAFT_MESSAGE}">Options</button>
+            </div>
+            <div class="review-panel-comment-input"><div class="cm-content" contenteditable="true"></div></div>
+        </section>
+        <script>
+            history.replaceState(null, '', location.pathname);
+            for (const content of document.querySelectorAll('.cm-content')) {{
+                const view = {{
+                    contentDOM: content,
+                    state: {{ get doc() {{
+                        const text = content.textContent;
+                        return {{ length: text.length, toString: () => text }};
+                    }} }},
+                    dispatch({{ changes }}) {{
+                        const {{ from, insert }} = changes;
+                        const text = content.textContent;
+                        content.textContent = text.slice(0, from) + insert + text.slice(from);
+                    }},
+                }};
+                content.cmTile = {{ root: {{ view }} }};
+            }}
+            setTimeout(() => {{
+                document.querySelector('#other-thread').classList.remove('review-panel-entry-selected');
+                document.querySelector('#draft-thread').classList.add('review-panel-entry-selected');
+            }}, 150);
+        </script>"""
 
 
 def smoke(root, package, screenshots):
@@ -77,6 +121,10 @@ def smoke(root, package, screenshots):
         requests.append((route.request.method, url))
         if url == EDITOR:
             route.fulfill(content_type="text/html", body="<title>Fixture - Overleaf</title>")
+        elif url.startswith(EDITOR + "?") and parse_qs(urlsplit(url).query) == {
+            "doc": [DRAFT_DOC], "comment": [DRAFT_THREAD],
+        }:
+            route.fulfill(content_type="text/html", body=reply_editor_fixture())
         elif url == EDITOR + "/threads":
             route.fulfill(status=status_code, json=current)
         elif url == EDITOR + "/ranges":
@@ -201,6 +249,44 @@ def smoke(root, package, screenshots):
                     viewer.locator(".thread summary").click()
                     expect(viewer.locator(".quoted-text")).to_have_text(demo["quote"])
                     viewer.screenshot(path=screenshots / f"screenshot-{locale}.png")
+
+            status_code = 200
+            current = {DRAFT_THREAD: {"messages": [{"id": DRAFT_MESSAGE, "content": "Clarify the results."}]}}
+            ranges = [{"id": DRAFT_DOC, "ranges": {"comments": [
+                {"op": {"t": DRAFT_THREAD, "c": "The original result.", "p": 18}},
+            ]}}]
+            viewer.locator("#language").select_option("en")
+            viewer.locator("#refresh").click()
+            expect(viewer.locator(".thread")).to_contain_text("Clarify the results.")
+            viewer.locator("#reply-draft > summary").click()
+            draft_path = root / "reply-draft.json"
+            draft_path.write_text(json.dumps({
+                "project_id": PROJECT, "thread_id": DRAFT_THREAD, "body": DRAFT_TEXT,
+            }), encoding="utf-8")
+
+            with original.expect_request(lambda request: request.url.startswith(EDITOR + "?")) as navigation:
+                viewer.locator("#reply-draft-file").set_input_files(draft_path)
+            assert parse_qs(urlsplit(navigation.value.url).query) == {
+                "doc": [DRAFT_DOC], "comment": [DRAFT_THREAD],
+            }
+            expect(viewer.locator("#reply-draft-notice")).to_have_text(
+                "Draft filled in Overleaf. Review it there before sending.", timeout=15000,
+            )
+            assert original.locator("#draft-thread .cm-content").text_content() == DRAFT_TEXT
+            assert original.locator("#other-thread .cm-content").text_content() == ""
+            expect(original.locator("#draft-thread .cm-content b")).to_have_count(0)
+
+            # A collapsed panel can hide a reply editor while retaining its draft.
+            original.locator("#draft-thread").evaluate("thread => { thread.hidden = true }")
+            requests_before_retry = len(requests)
+            viewer.locator("#reply-draft-file").set_input_files(draft_path)
+            expect(viewer.locator("#reply-draft-notice")).to_have_text(
+                "The Overleaf tab has an open comment editor or an unsent draft. "
+                "Finish it before importing another draft.",
+            )
+            assert original.locator("#draft-thread .cm-content").text_content() == DRAFT_TEXT
+            assert all(not url.startswith(EDITOR + "?") for _, url in requests[requests_before_retry:]), requests
+            assert all(method == "GET" for method, _ in requests), requests
         finally:
             context.close()
 

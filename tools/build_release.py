@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
     "background.js", "client.js", "core.js", "i18n.js",
-    "review.html", "review.css", "review.js",
+    "reply-editor.js", "review.html", "review.css", "review.js",
     "_locales/en/messages.json", "_locales/zh_CN/messages.json",
 )
 

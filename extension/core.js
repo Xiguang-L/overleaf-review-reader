@@ -18,6 +18,16 @@ export function readTarget(hash) {
   return { tabId: Number(match[1]), projectId: match[2].toLowerCase() };
 }
 
+export function parseReplyDraft(contents) {
+  const draft = JSON.parse(contents.replace(/^\uFEFF/, ""));
+  if (!record(draft) || typeof draft.project_id !== "string" ||
+      !/^[0-9a-f]{24}$/i.test(draft.project_id) || !text(draft.thread_id) ||
+      draft.thread_id !== draft.thread_id.trim() || !text(draft.body)) {
+    throw new Error("Invalid reply draft");
+  }
+  return { projectId: draft.project_id.toLowerCase(), threadId: draft.thread_id, body: draft.body };
+}
+
 function threadEntries(payload) {
   const threads = record(payload) && Object.hasOwn(payload, "threads") ? payload.threads : payload;
   if (Array.isArray(threads)) {
